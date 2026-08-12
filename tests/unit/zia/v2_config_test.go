@@ -3,7 +3,9 @@ package zia_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -181,6 +183,120 @@ func TestNewConfiguration(t *testing.T) {
 		// Default values should be applied
 		assert.NotNil(t, cfg.ZIA)
 	})
+}
+
+func TestNewConfigurationReturnsIndependentConfigurations(t *testing.T) {
+	first, err := zia.NewConfiguration(
+		zia.WithZiaUsername("first@example.com"),
+		zia.WithZiaPassword("first-password"),
+		zia.WithZiaAPIKey("first-api-key"),
+		zia.WithZiaCloud("zscalerone"),
+		func(cfg *zia.Configuration) {
+			cfg.DefaultHeader["X-Test-Tenant"] = "first"
+		},
+	)
+	require.NoError(t, err)
+
+	second, err := zia.NewConfiguration(
+		zia.WithZiaUsername("second@example.com"),
+		zia.WithZiaPassword("second-password"),
+		zia.WithZiaAPIKey("second-api-key"),
+		zia.WithZiaCloud("zscalertwo"),
+		func(cfg *zia.Configuration) {
+			cfg.DefaultHeader["X-Test-Tenant"] = "second"
+		},
+	)
+	require.NoError(t, err)
+
+	require.NotSame(t, first, second)
+	assert.Equal(t, "first@example.com", first.ZIA.Client.ZIAUsername)
+	assert.Equal(t, "second@example.com", second.ZIA.Client.ZIAUsername)
+	assert.Equal(t, "first-password", first.ZIA.Client.ZIAPassword)
+	assert.Equal(t, "second-password", second.ZIA.Client.ZIAPassword)
+	assert.Equal(t, "first-api-key", first.ZIA.Client.ZIAApiKey)
+	assert.Equal(t, "second-api-key", second.ZIA.Client.ZIAApiKey)
+	assert.Equal(t, "zscalerone", first.ZIA.Client.ZIACloud)
+	assert.Equal(t, "zscalertwo", second.ZIA.Client.ZIACloud)
+	require.NotNil(t, first.BaseURL)
+	require.NotNil(t, second.BaseURL)
+	assert.Equal(t, "https://zsapi.zscalerone.net", first.BaseURL.String())
+	assert.Equal(t, "https://zsapi.zscalertwo.net", second.BaseURL.String())
+	require.NotSame(t, first.BaseURL, second.BaseURL)
+	require.NotSame(t, first.HTTPClient, second.HTTPClient)
+	assert.Equal(t, "first", first.DefaultHeader["X-Test-Tenant"])
+	assert.Equal(t, "second", second.DefaultHeader["X-Test-Tenant"])
+
+	first.DefaultHeader["X-First-Only"] = "true"
+	_, found := second.DefaultHeader["X-First-Only"]
+	assert.False(t, found)
+
+	assert.NotNil(t, first.Logger)
+	assert.NotNil(t, first.Context)
+	assert.NotNil(t, first.CacheManager)
+	assert.NotZero(t, first.ZIA.Client.RequestTimeout)
+	assert.NotZero(t, first.ZIA.Client.RateLimit.MaxRetries)
+}
+
+func TestNewConfigurationConcurrentIsolation(t *testing.T) {
+	const workers = 32
+
+	type result struct {
+		cfg *zia.Configuration
+		err error
+	}
+
+	start := make(chan struct{})
+	results := make([]result, workers)
+
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+
+			tenant := fmt.Sprintf("tenant-%02d", i)
+			results[i].cfg, results[i].err = zia.NewConfiguration(
+				zia.WithZiaUsername(tenant+"@example.com"),
+				zia.WithZiaPassword(tenant+"-password"),
+				zia.WithZiaAPIKey(tenant+"-api-key"),
+				zia.WithZiaCloud(tenant),
+				func(cfg *zia.Configuration) {
+					cfg.DefaultHeader["X-Test-Tenant"] = tenant
+				},
+			)
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	seenConfigurations := make(map[*zia.Configuration]struct{}, workers)
+	seenHTTPClients := make(map[*http.Client]struct{}, workers)
+	for i, result := range results {
+		require.NoError(t, result.err)
+		require.NotNil(t, result.cfg)
+
+		tenant := fmt.Sprintf("tenant-%02d", i)
+		assert.Equal(t, tenant+"@example.com", result.cfg.ZIA.Client.ZIAUsername)
+		assert.Equal(t, tenant+"-password", result.cfg.ZIA.Client.ZIAPassword)
+		assert.Equal(t, tenant+"-api-key", result.cfg.ZIA.Client.ZIAApiKey)
+		assert.Equal(t, tenant, result.cfg.ZIA.Client.ZIACloud)
+		require.NotNil(t, result.cfg.BaseURL)
+		assert.Equal(t, "https://zsapi."+tenant+".net", result.cfg.BaseURL.String())
+		assert.Equal(t, tenant, result.cfg.DefaultHeader["X-Test-Tenant"])
+		require.NotNil(t, result.cfg.HTTPClient)
+
+		if _, found := seenConfigurations[result.cfg]; found {
+			t.Fatalf("NewConfiguration returned the same configuration for multiple tenants")
+		}
+		seenConfigurations[result.cfg] = struct{}{}
+
+		if _, found := seenHTTPClients[result.cfg.HTTPClient]; found {
+			t.Fatalf("NewConfiguration returned the same HTTP client for multiple tenants")
+		}
+		seenHTTPClients[result.cfg.HTTPClient] = struct{}{}
+	}
 }
 
 // =====================================================

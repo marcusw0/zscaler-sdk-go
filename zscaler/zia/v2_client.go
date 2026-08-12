@@ -119,7 +119,7 @@ func NewClient(config *Configuration) (*Client, error) {
 // Configuration, otherwise it calls NewClient, caches the result, and returns
 // it. This ensures the JSESSIONID obtained during the first authentication is
 // reused across all subsequent calls that share the same Configuration
-// instance (which is already a singleton via sync.Once in NewConfiguration).
+// instance.
 func (c *Configuration) GetOrCreateClient() (*Client, error) {
 	c.clientMu.Lock()
 	defer c.clientMu.Unlock()
@@ -602,52 +602,72 @@ func (c *Client) Logout(ctx context.Context) error {
 }
 
 func (c *Client) startSessionTicker(ctx context.Context) {
-	if c.sessionTimeout > 0 {
-		c.sessionTicker = time.NewTicker(c.sessionTimeout - jSessionTimeoutOffset)
-		go func() {
-			for {
+	refreshInterval := c.sessionTimeout - jSessionTimeoutOffset
+	if refreshInterval <= 0 {
+		c.Logger.Printf("[ERROR] Invalid session timeout value: %v\n", c.sessionTimeout)
+		return
+	}
+
+	ticker := time.NewTicker(refreshInterval)
+	c.sessionTickerWG.Add(1)
+	go func() {
+		defer c.sessionTickerWG.Done()
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				c.Lock()
 				select {
-				case <-c.sessionTicker.C:
-					c.Lock()
-					if !c.refreshing {
-						c.refreshing = true
-						c.Unlock()
-						c.refreshSession()
-						c.Lock()
-						c.refreshing = false
-					}
-					c.Unlock()
 				case <-ctx.Done():
-					c.sessionTicker.Stop()
+					c.Unlock()
 					return
+				default:
+				}
+
+				if c.refreshing {
+					c.Unlock()
+					continue
+				}
+
+				c.refreshing = true
+				err := c.refreshSession()
+				c.refreshing = false
+				c.Unlock()
+				if err != nil {
+					c.Logger.Printf("[WARN] Failed to refresh session from ticker: %v", err)
 				}
 			}
-		}()
-	} else {
-		c.Logger.Printf("[ERROR] Invalid session timeout value: %v\n", c.sessionTimeout)
-	}
+		}
+	}()
 }
 
 func (c *Client) Close() {
-	c.Lock()
-	defer c.Unlock()
-
-	// Cancel the session ticker context
-	if c.cancelFunc != nil {
-		c.cancelFunc()
-	}
-
-	// Explicitly logout to invalidate the session on the server
-	if c.session != nil && c.session.JSessionID != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		if err := c.Logout(ctx); err != nil {
-			c.Logger.Printf("[WARN] Failed to logout during client close: %v", err)
-		} else {
-			c.Logger.Printf("[INFO] Successfully logged out during client close")
+	c.closeOnce.Do(func() {
+		// Cancel the session ticker context
+		if c.cancelFunc != nil {
+			c.cancelFunc()
 		}
-	}
+		c.sessionTickerWG.Wait()
+
+		c.Lock()
+		shouldLogout := c.session != nil && c.session.JSessionID != ""
+		c.Unlock()
+
+		// Explicitly logout to invalidate the session on the server
+		if shouldLogout {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			if err := c.Logout(ctx); err != nil {
+				c.Logger.Printf("[WARN] Failed to logout during client close: %v", err)
+			} else {
+				c.Logger.Printf("[INFO] Successfully logged out during client close")
+			}
+		}
+	})
 }
 
 func (c *Client) do(req *http.Request, start time.Time, reqID string) (*http.Response, error) {

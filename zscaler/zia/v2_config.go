@@ -47,9 +47,6 @@ const (
 	ZIA_CLOUD    = "ZIA_CLOUD"
 )
 
-var globalConfig *Configuration
-var configOnce sync.Once
-
 type contextKey string
 
 func (c contextKey) String() string {
@@ -82,11 +79,11 @@ type Client struct {
 	cacheCleanwindow time.Duration
 	cacheMaxSizeMB   int
 	rateLimiter      *rl.RateLimiter
-	sessionTicker    *time.Ticker
-	// stopTicker       chan bool
-	ctx        context.Context
-	cancelFunc context.CancelFunc
-	refreshing bool
+	ctx              context.Context
+	cancelFunc       context.CancelFunc
+	sessionTickerWG  sync.WaitGroup
+	closeOnce        sync.Once
+	refreshing       bool
 }
 
 // Session ...
@@ -153,92 +150,87 @@ type Configuration struct {
 }
 
 func NewConfiguration(conf ...ConfigSetter) (*Configuration, error) {
-	configOnce.Do(func() {
-		logger := logger.GetDefaultLogger(loggerPrefix)
-		globalConfig = &Configuration{
-			DefaultHeader: make(map[string]string),
-			Logger:        logger,
-			UserAgent:     fmt.Sprintf("zscaler-sdk-go/%s golang/%s %s/%s", VERSION, runtime.Version(), runtime.GOOS, runtime.GOARCH),
-			Debug:         false,
-			Context:       context.Background(),
-		}
-
-		// Apply ConfigSetters first to ensure all values are set before use
-		for _, confSetter := range conf {
-			confSetter(globalConfig)
-		}
-
-		// Parse and validate the base URL
-		if globalConfig.ZIA.Client.ZIACloud == "" {
-			logger.Printf("[ERROR] Missing ZIA cloud configuration.")
-			return
-		}
-
-		// Debug log to ensure ZIACloud is set correctly
-		logger.Printf("[DEBUG] ZIACloud: %s", globalConfig.ZIA.Client.ZIACloud)
-
-		rawURL := fmt.Sprintf("https://zsapi.%s.net", globalConfig.ZIA.Client.ZIACloud)
-		if globalConfig.ZIA.Client.ZIACloud == "zspreview" {
-			rawURL = fmt.Sprintf("https://admin.%s.net", globalConfig.ZIA.Client.ZIACloud)
-		}
-
-		parsedURL, err := url.Parse(rawURL)
-		if err != nil {
-			logger.Printf("[ERROR] Error occurred while parsing the base URL: %v", err)
-			return
-		}
-		globalConfig.BaseURL = parsedURL
-
-		// Initialize cache with defaults
-		if globalConfig.ZIA.Client.Cache.DefaultTtl == 0 {
-			globalConfig.ZIA.Client.Cache.DefaultTtl = time.Minute * 10
-		}
-		if globalConfig.ZIA.Client.Cache.DefaultTti == 0 {
-			globalConfig.ZIA.Client.Cache.DefaultTti = time.Minute * 8
-		}
-		globalConfig.CacheManager = newCache(globalConfig)
-
-		// Set default rate limit and request timeout values
-		globalConfig.ZIA.Client.RateLimit.MaxRetries = MaxNumOfRetries
-		globalConfig.ZIA.Client.RateLimit.RetryWaitMax = time.Second * time.Duration(RetryWaitMaxSeconds)
-		globalConfig.ZIA.Client.RateLimit.RetryWaitMin = time.Second * time.Duration(RetryWaitMinSeconds)
-		globalConfig.ZIA.Client.RequestTimeout = time.Duration(requestTimeout) * time.Second
-
-		// Initialize testing configurations
-		globalConfig.ZIA.Testing.DisableHttpsCheck = false
-
-		// Read configuration from system and environment
-		readConfigFromSystem(globalConfig)
-		readConfigFromEnvironment(globalConfig)
-
-		// Set up HTTP clients
-		setHttpClients(globalConfig)
-		if globalConfig.HTTPClient == nil {
-			logger.Printf("[ERROR] HTTP clients not initialized")
-			return
-		}
-
-		// Validate critical configuration fields
-		if globalConfig.ZIA.Client.ZIAUsername == "" ||
-			globalConfig.ZIA.Client.ZIAPassword == "" ||
-			globalConfig.ZIA.Client.ZIAApiKey == "" {
-			logger.Printf("[ERROR] Missing client credentials (ZIA_USERNAME, ZIA_PASSWORD, ZIA_API_KEY).")
-			return
-		}
-
-		// Log success initialization
-		logger.Printf("[INFO] Configuration successfully initialized.")
-	})
-
-	if globalConfig.UserAgentExtra != "" {
-		globalConfig.UserAgent = fmt.Sprintf("%s %s", globalConfig.UserAgent, globalConfig.UserAgentExtra)
+	logger := logger.GetDefaultLogger(loggerPrefix)
+	cfg := &Configuration{
+		DefaultHeader: make(map[string]string),
+		Logger:        logger,
+		UserAgent:     fmt.Sprintf("zscaler-sdk-go/%s golang/%s %s/%s", VERSION, runtime.Version(), runtime.GOOS, runtime.GOARCH),
+		Debug:         false,
+		Context:       context.Background(),
 	}
 
-	// Return the global configuration
-	if globalConfig == nil {
-		return nil, fmt.Errorf("failed to initialize configuration")
+	defer func() {
+		if cfg.UserAgentExtra != "" {
+			cfg.UserAgent = fmt.Sprintf("%s %s", cfg.UserAgent, cfg.UserAgentExtra)
+		}
+	}()
+
+	// Apply ConfigSetters first to ensure all values are set before use
+	for _, confSetter := range conf {
+		confSetter(cfg)
 	}
-	return globalConfig, nil
+
+	// Parse and validate the base URL
+	if cfg.ZIA.Client.ZIACloud == "" {
+		logger.Printf("[ERROR] Missing ZIA cloud configuration.")
+		return cfg, nil
+	}
+
+	// Debug log to ensure ZIACloud is set correctly
+	logger.Printf("[DEBUG] ZIACloud: %s", cfg.ZIA.Client.ZIACloud)
+
+	rawURL := fmt.Sprintf("https://zsapi.%s.net", cfg.ZIA.Client.ZIACloud)
+	if cfg.ZIA.Client.ZIACloud == "zspreview" {
+		rawURL = fmt.Sprintf("https://admin.%s.net", cfg.ZIA.Client.ZIACloud)
+	}
+
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		logger.Printf("[ERROR] Error occurred while parsing the base URL: %v", err)
+		return cfg, nil
+	}
+	cfg.BaseURL = parsedURL
+
+	// Initialize cache with defaults
+	if cfg.ZIA.Client.Cache.DefaultTtl == 0 {
+		cfg.ZIA.Client.Cache.DefaultTtl = time.Minute * 10
+	}
+	if cfg.ZIA.Client.Cache.DefaultTti == 0 {
+		cfg.ZIA.Client.Cache.DefaultTti = time.Minute * 8
+	}
+	cfg.CacheManager = newCache(cfg)
+
+	// Set default rate limit and request timeout values
+	cfg.ZIA.Client.RateLimit.MaxRetries = MaxNumOfRetries
+	cfg.ZIA.Client.RateLimit.RetryWaitMax = time.Second * time.Duration(RetryWaitMaxSeconds)
+	cfg.ZIA.Client.RateLimit.RetryWaitMin = time.Second * time.Duration(RetryWaitMinSeconds)
+	cfg.ZIA.Client.RequestTimeout = time.Duration(requestTimeout) * time.Second
+
+	// Initialize testing configurations
+	cfg.ZIA.Testing.DisableHttpsCheck = false
+
+	// Read configuration from system and environment
+	readConfigFromSystem(cfg)
+	readConfigFromEnvironment(cfg)
+
+	// Set up HTTP clients
+	setHttpClients(cfg)
+	if cfg.HTTPClient == nil {
+		logger.Printf("[ERROR] HTTP clients not initialized")
+		return cfg, nil
+	}
+
+	// Validate critical configuration fields
+	if cfg.ZIA.Client.ZIAUsername == "" ||
+		cfg.ZIA.Client.ZIAPassword == "" ||
+		cfg.ZIA.Client.ZIAApiKey == "" {
+		logger.Printf("[ERROR] Missing client credentials (ZIA_USERNAME, ZIA_PASSWORD, ZIA_API_KEY).")
+		return cfg, nil
+	}
+
+	// Log success initialization
+	logger.Printf("[INFO] Configuration successfully initialized.")
+	return cfg, nil
 }
 
 type ConfigSetter func(*Configuration)
